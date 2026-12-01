@@ -98,7 +98,7 @@ To clean up automatically, set `snaptrack.autoCleanup.checkpointMaxAgeDays` or `
 Everything lives in a **`.snaptrack`** folder inside your project:
 
 - File contents are compressed (zlib) and named by their **SHA-1** hash, so identical files are stored once, just like Git objects.
-- A `commits.json` file lists your commits.
+- A `commits.jsonl` file lists your commits and checkpoints, one per line. (Before 1.4.1 this was `commits.json`; it is converted automatically and the old file is kept as `commits.json.bak`.)
 
 To stop tracking, delete `.snaptrack`. Git is never touched.
 

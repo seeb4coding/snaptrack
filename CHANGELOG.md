@@ -1,4 +1,8 @@
 # Changelog
+## 1.4.1
+- Fix: "SnapTrack: Invalid string length" when committing or saving a checkpoint in big folders with a long history. The history file passed JavaScript's ~512 MB text limit. History is now stored one entry per line (`.snaptrack/commits.jsonl`) and never handled as one big piece of text. A commit or checkpoint now adds only its own line instead of rewriting the whole history.
+- Existing history is converted automatically on the next commit or checkpoint, including history files already over the limit. The old `commits.json` is kept as `commits.json.bak`.
+- Note: once converted, a folder can't be read by SnapTrack 1.4.0 or older. Update every machine that opens the folder.
 ## 1.4.0
 - Big folders: commit, Start Tracking, checkpoints, Discard and Restore Project now handle any number of files (tested with 20,000) without freezing VS Code. Work runs in parallel in the background, about twice as fast, with a progress notification ("saving 12,345 / 20,000 files").
 - Commits no longer fail because of one locked file. Brief Windows locks (antivirus, indexers) are retried. A file that stays locked is left out with a warning, stays in Changes, and the rest is committed.
