@@ -108,7 +108,7 @@ test('extension 1.2: auto message, named checkpoint, pin, search, recently delet
   assert.deepEqual((await H.getChildren()).map(n => H.getTreeItem(n).label), ['Update index.php (+1 new)']); assert.equal(vs._ctx['snaptrack.filtering'], true);
   await vs._commands['snaptrack.clearSearch'](); assert.equal(vs._ctx['snaptrack.filtering'], false);
   // #2 recently deleted node + restore
-  fs.unlinkSync(path.join(root, 'gone.css'));
+  fs.unlinkSync(path.join(root, 'gone.css')); await vs._commands['snaptrack.refresh']();   // the file watcher does this in VS Code
   top = await H.getChildren(); assert.equal(top[0].type, 'deletedRoot'); const del = await H.getChildren(top[0]);
   assert.equal(H.getTreeItem(del[0]).label, 'gone.css'); await vs._commands['snaptrack.restoreDeleted'](del[0]);
   assert.equal(fs.readFileSync(path.join(root, 'gone.css'), 'utf8'), 'x{}'); assert.notEqual((await H.getChildren())[0].type, 'deletedRoot');
