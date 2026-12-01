@@ -93,3 +93,28 @@ test('a folder that cannot be read is not recorded as deleted', async () => {
   assert.deepEqual(st.changes.map(c => c.kind + c.path), ['Mtop']);
   assert.ok('sub/a' in s.head().files && 'sub/b' in s.head().files);
 });
+
+test('old commits.json history is read, then converted to commits.jsonl on the next commit (old file kept as .bak)', () => {
+  const d = tmp(); w(d, 'a', '1'); const s = new Store(d); s.init(); w(d, 'a', '2'); const c1 = s.commit('second');
+  const dir = path.join(d, '.snaptrack'), list = s.commits();
+  fs.unlinkSync(path.join(dir, 'commits.jsonl')); fs.writeFileSync(path.join(dir, 'commits.json'), JSON.stringify(list, null, 1));   // what 1.4.0 and older wrote
+  const old = new Store(d); assert.ok(old.exists()); assert.equal(old.head().id, c1.id); assert.equal(old.log().length, 2);
+  w(d, 'a', '3'); const c2 = old.commit('third');
+  assert.ok(fs.existsSync(path.join(dir, 'commits.jsonl'))); assert.ok(fs.existsSync(path.join(dir, 'commits.json.bak'))); assert.ok(!fs.existsSync(path.join(dir, 'commits.json')));
+  assert.deepEqual(new Store(d).log().map(c => c.id), [c2.id, c1.id, list[0].id]);
+});
+
+test('old commits.json too long for one string is read entry by entry', () => {
+  const d = tmp(); w(d, 'a', '1'); const s = new Store(d); s.init(); w(d, 'a', '2'); s.commit('second');
+  const dir = path.join(d, '.snaptrack'), list = s.commits(); fs.unlinkSync(path.join(dir, 'commits.jsonl'));
+  // a damaged first entry makes JSON.parse of the whole array fail, so the entry-by-entry reader is used
+  fs.writeFileSync(path.join(dir, 'commits.json'), JSON.stringify(list, null, 1).replace('"parent"', '"parent" BROKEN'));
+  assert.deepEqual(new Store(d).commits().map(c => c.message), ['second']);
+});
+
+test('a history line cut short by a crash does not break the next commit', () => {
+  const d = tmp(); w(d, 'a', '1'); const s = new Store(d); const c0 = s.init();
+  fs.appendFileSync(path.join(d, '.snaptrack', 'commits.jsonl'), '{"id":"half-writ');
+  w(d, 'a', '2'); const c1 = s.commit('after crash');
+  assert.deepEqual(new Store(d).log().map(c => c.id), [c1.id, c0.id]);
+});

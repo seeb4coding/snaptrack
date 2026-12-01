@@ -2,7 +2,7 @@
 //
 // Layout inside the tracked folder:
 //   .snaptrack/objects/ab/cdef...   file contents, zlib-compressed, named by SHA-1 (like Git blobs)
-//   .snaptrack/commits.json         list of commits { id, parent, message, time, files: { "rel/path": sha } }
+//   .snaptrack/commits.jsonl        one commit per line { id, parent, message, time, files: { "rel/path": sha } } (was commits.json before 1.4.1)
 //   .snaptrack/index.json           cache: rel/path -> [size, mtimeMs, sha] so unchanged files are not re-hashed
 import * as fs from 'fs';
 import * as path from 'path';
@@ -88,6 +88,43 @@ async function writeAtomicAsync(file: string, data: Buffer) {
   try { await retry(() => fs.promises.writeFile(tmp, data)); await retry(() => fs.promises.rename(tmp, file)); }
   catch (e) { try { await fs.promises.unlink(tmp); } catch { /* not there */ } throw e; }
 }
+// ---------- history file ----------
+const LOG = 'commits.jsonl', LEGACY = 'commits.json';
+export const isTracked = (dir: string) => fs.existsSync(path.join(dir, LOG)) || fs.existsSync(path.join(dir, LEGACY));
+/** one JSON entry per line, parsed line by line from the raw bytes (no single big string) */
+function readLines(buf: Buffer): Commit[] {
+  const out: Commit[] = [];
+  for (let at = 0; at < buf.length;) {
+    let nl = buf.indexOf(10, at); if (nl < 0) nl = buf.length;
+    if (nl > at) { try { out.push(JSON.parse(buf.toString('utf8', at, nl))); } catch { /* a line cut short by a crash */ } }
+    at = nl + 1;
+  }
+  return out;
+}
+/** old commits.json (a JSON array written with JSON.stringify(list, null, 1)). Too big for one string: split at the entries. */
+function readLegacy(file: string): Commit[] {
+  let buf: Buffer; try { buf = fs.readFileSync(file); } catch { return []; }
+  try { return JSON.parse(buf.toString('utf8')); } catch { /* too long for one string, or not that layout */ }
+  const out: Commit[] = [], END = Buffer.from('\n }');          // with indent 1, only an entry's closing brace has exactly one space
+  let at = buf.indexOf('{');
+  while (at >= 0) {
+    const end = buf.indexOf(END, at); if (end < 0) break;
+    try { out.push(JSON.parse(buf.toString('utf8', at, end + END.length))); } catch { /* skip a damaged entry */ }
+    at = buf.indexOf('{', end + END.length);
+  }
+  return out;
+}
+/** write the history one entry at a time to a temp file, then swap it in */
+function writeLinesAtomic(file: string, list: Commit[]) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = tmpName(file);
+  try {
+    const fd = retrySync(() => fs.openSync(tmp, 'w'));
+    try { for (const c of list) fs.writeSync(fd, JSON.stringify(c) + '\n'); } finally { fs.closeSync(fd); }
+    retrySync(() => fs.renameSync(tmp, file));
+  } catch (e) { try { fs.unlinkSync(tmp); } catch { /* not there */ } throw e; }
+}
+
 /** run `fn` over `items` with at most `limit` running at once */
 async function pool<T>(items: T[], limit: number, fn: (x: T) => Promise<void>) {
   let i = 0;
@@ -109,7 +146,7 @@ export class Store {
     this.opts = { maxFileSizeMB: opts.maxFileSizeMB ?? 20, exclude: opts.exclude ?? [] };
   }
   setOptions(opts: StoreOptions) { this.opts = { ...this.opts, ...opts } as Required<StoreOptions>; }
-  exists(): boolean { return fs.existsSync(path.join(this.dir, 'commits.json')); }
+  exists(): boolean { return isTracked(this.dir); }
 
   // ---------- objects ----------
   private objPath(sha: string) { return path.join(this.dir, 'objects', sha.slice(0, 2), sha.slice(2)); }
@@ -133,21 +170,36 @@ export class Store {
   readObject(sha: string): Buffer { return zlib.inflateSync(fs.readFileSync(this.objPath(sha))); }
 
   // ---------- commits ----------
-  // commits.json is parsed once and kept while the file is unchanged (it can be many MB with thousands of files per entry)
+  // History is commits.jsonl: one entry per line. It is never turned into one big string (an entry holds the whole file list,
+  // so a big folder with a long history passes JavaScript's ~512 MB string limit), and a commit / checkpoint only appends a line.
+  // Older versions used one JSON array in commits.json: it is still read, and converted on the next write (kept as commits.json.bak).
   private commitCache?: { mtime: number; size: number; list: Commit[] };
   commits(): Commit[] {
-    const f = path.join(this.dir, 'commits.json');
+    const f = path.join(this.dir, LOG);
     try {
       const st = fs.statSync(f), cc = this.commitCache;
       if (cc && cc.mtime === st.mtimeMs && cc.size === st.size) return cc.list.slice();
-      const list: Commit[] = JSON.parse(fs.readFileSync(f, 'utf8')); this.commitCache = { mtime: st.mtimeMs, size: st.size, list };
+      const list = readLines(fs.readFileSync(f)); this.commitCache = { mtime: st.mtimeMs, size: st.size, list };
       return list.slice();
-    } catch { return []; }
+    } catch { return readLegacy(path.join(this.dir, LEGACY)); }
   }
   private saveCommits(list: Commit[]) {
-    const f = path.join(this.dir, 'commits.json'); this.commitCache = undefined;
-    writeAtomic(f, JSON.stringify(list, null, 1));
+    const f = path.join(this.dir, LOG); this.commitCache = undefined;
+    writeLinesAtomic(f, list);
     try { const st = fs.statSync(f); this.commitCache = { mtime: st.mtimeMs, size: st.size, list: list.slice() }; } catch { /* re-read next time */ }
+    const old = path.join(this.dir, LEGACY);    // converted: keep the old file as a backup (older SnapTrack versions must not keep writing to it)
+    if (fs.existsSync(old)) { try { retrySync(() => fs.renameSync(old, old + '.bak')); } catch { /* try again next save */ } }
+  }
+  /** add one entry at the end of the history (writes only that entry) */
+  private appendCommit(c: Commit) {
+    const f = path.join(this.dir, LOG);
+    if (!fs.existsSync(f)) { this.saveCommits([...this.commits(), c]); return; }   // old format: convert first
+    const before = fs.statSync(f), cc = this.commitCache, fresh = cc && cc.mtime === before.mtimeMs && cc.size === before.size;
+    let sep = '';                                                                     // a line cut short by a crash must not swallow this entry
+    if (before.size) { const fd = fs.openSync(f, 'r'), b = Buffer.alloc(1); try { fs.readSync(fd, b, 0, 1, before.size - 1); } finally { fs.closeSync(fd); } if (b[0] !== 10) sep = '\n'; }
+    retrySync(() => fs.appendFileSync(f, sep + JSON.stringify(c) + '\n'));
+    this.commitCache = undefined;
+    if (fresh) { try { const st = fs.statSync(f); this.commitCache = { mtime: st.mtimeMs, size: st.size, list: [...cc!.list, c] }; } catch { /* re-read next time */ } }
   }
   // async writes (commit / checkpoint / restore) run one at a time per store
   private queue: Promise<unknown> = Promise.resolve();
@@ -277,7 +329,7 @@ export class Store {
   }
   /** Commit all changes, or only `paths` when given. Returns the new commit. */
   commit(message: string, paths?: string[], allowEmpty = false): Commit {
-    const list = this.commits(), head = this.head();
+    const head = this.head();
     const cur = this.scan(), base: FileMap = head ? { ...head.files } : {};
     const changes = Store.compare(base, cur).filter(c => !paths || paths.includes(c.path));
     if (!changes.length && !allowEmpty) throw new Error('Nothing to commit.');
@@ -290,7 +342,7 @@ export class Store {
     const time = new Date().toISOString();
     const id = sha1(Buffer.from(JSON.stringify({ parent: head?.id ?? null, message, time, files: base }))).slice(0, 12);
     const commit: Commit = { id, parent: head?.id ?? null, message: message.trim() || '(no message)', time, files: base };
-    list.push(commit); this.saveCommits(list);
+    this.appendCommit(commit);
     return commit;
   }
   /** init() for any number of files, without blocking. */
@@ -315,7 +367,7 @@ export class Store {
       const time = new Date().toISOString();
       const id = sha1(Buffer.from(JSON.stringify({ parent: head?.id ?? null, message, time, files: base }))).slice(0, 12);
       const commit: Commit = { id, parent: head?.id ?? null, message: message.trim() || '(no message)', time, files: base };
-      const list = this.commits(); list.push(commit); this.saveCommits(list);
+      this.appendCommit(commit);
       return commit;
     });
   }
@@ -323,7 +375,7 @@ export class Store {
    *  Returns null when nothing changed since the newest snapshot. */
   checkpoint(message?: string, opts: { named?: boolean } = {}): Commit | null {
     if (!this.exists()) return null;
-    const list = this.commits(), head = this.head(), latest = this.latest(), cur = this.scan();
+    const head = this.head(), latest = this.latest(), cur = this.scan();
     const diff = Store.compare(latest ? latest.files : {}, cur); if (!diff.length && !opts.named) return null;   // a named checkpoint is saved even with no new changes
     const files: FileMap = { ...(latest ? latest.files : {}) };
     for (const c of diff) { if (c.kind === 'D') { delete files[c.path]; continue; } try { files[c.path] = this.writeObject(fs.readFileSync(path.join(this.root, c.path))); } catch { delete files[c.path]; } }
@@ -332,7 +384,7 @@ export class Store {
     const id = sha1(Buffer.from(JSON.stringify({ parent: head?.id ?? null, msg, time, files, auto: true }))).slice(0, 12);
     const c: Commit = { id, parent: head?.id ?? null, message: msg, time, files, auto: true };
     if (opts.named) { c.named = true; c.pinned = true; }        // named checkpoints are kept by Clean Up
-    list.push(c); this.saveCommits(list); return c;
+    this.appendCommit(c); return c;
   }
   /** checkpoint() for any number of files, without blocking. A file that can't be read keeps its previous version. */
   checkpointAsync(message?: string, opts: { named?: boolean } = {}, o: WriteOptions = {}): Promise<Commit | null> {
@@ -347,7 +399,7 @@ export class Store {
       const id = sha1(Buffer.from(JSON.stringify({ parent: head?.id ?? null, msg, time, files, auto: true }))).slice(0, 12);
       const c: Commit = { id, parent: head?.id ?? null, message: msg, time, files, auto: true };
       if (opts.named) { c.named = true; c.pinned = true; }
-      const list = this.commits(); list.push(c); this.saveCommits(list); return c;
+      this.appendCommit(c); return c;
     });
   }
   /** Put many files back to how they are in `commitId` (default: last commit), in parallel. Returns files written / deleted. */

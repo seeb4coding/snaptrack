@@ -4,14 +4,14 @@
 import * as path from 'path';
 import * as fs from 'fs';
 import * as readline from 'readline';
-import { Store, unifiedDiff, isBinary, Change } from './core';
+import { Store, unifiedDiff, isBinary, Change, isTracked } from './core';
 
 const C = { r: '\x1b[31m', g: '\x1b[32m', y: '\x1b[33m', c: '\x1b[36m', b: '\x1b[1m', d: '\x1b[2m', x: '\x1b[0m' };
 const color = process.stdout.isTTY && !process.env.NO_COLOR;
 const paint = (c: string, s: string) => (color ? c + s + C.x : s);
 const KCOL: Record<string, string> = { M: C.y, A: C.g, D: C.r };
 
-function findRoot(start: string): string { let d = start; for (;;) { if (fs.existsSync(path.join(d, '.snaptrack', 'commits.json'))) return d; const p = path.dirname(d); if (p === d) return start; d = p; } }
+function findRoot(start: string): string { let d = start; for (;;) { if (isTracked(path.join(d, '.snaptrack'))) return d; const p = path.dirname(d); if (p === d) return start; d = p; } }
 function ask(q: string): Promise<boolean> { const rl = readline.createInterface({ input: process.stdin, output: process.stdout }); return new Promise(r => rl.question(q + ' [y/N] ', a => { rl.close(); r(/^y(es)?$/i.test(a.trim())); })); }
 function printDiff(store: Store, c: Change) {
   const old = c.oldSha ? store.readObject(c.oldSha) : Buffer.alloc(0);
