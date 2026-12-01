@@ -1,4 +1,14 @@
 # Changelog
+## 1.4.0
+- Big folders: commit, Start Tracking, checkpoints, Discard and Restore Project now handle any number of files (tested with 20,000) without freezing VS Code. Work runs in parallel in the background, about twice as fast, with a progress notification ("saving 12,345 / 20,000 files").
+- Commits no longer fail because of one locked file. Brief Windows locks (antivirus, indexers) are retried. A file that stays locked is left out with a warning, stays in Changes, and the rest is committed.
+- A file or folder that can't be read is never recorded as deleted.
+- Discard and Restore stop, changing nothing, if a file they would overwrite couldn't be saved in the safety checkpoint first.
+- Clean Up waits for a running commit or checkpoint, so it never removes data that is still being saved.
+- SnapTrack History stays fast with large commits: line counts (+added −deleted) for entries with many files are counted in the background, and the history file is read once instead of for every row.
+- Colored M / A / D icons in the Source Control Changes list: yellow for modified, green for added, red for deleted.
+- Get Started with SnapTrack walkthrough (Help → Get Started).
+- CLI: init and commit use the same faster engine and report locked files instead of failing.
 ## 1.3.1
 - README: demo GIF of the full flow (start tracking, M / A / D changes, side-by-side diff, commit), Marketplace and GitHub badges.
 ## 1.3.0

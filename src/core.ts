@@ -65,16 +65,45 @@ export function sha1(buf: Buffer): string { return crypto.createHash('sha1').upd
 export function isBinary(buf: Buffer): boolean { const n = Math.min(buf.length, 8000); for (let i = 0; i < n; i++) if (buf[i] === 0) return true; return false; }
 const toPosix = (p: string) => p.split(path.sep).join('/');
 
+// Windows: antivirus / indexers briefly lock new files, so a write or rename can fail with EPERM/EBUSY. Retry those.
+const TRANSIENT = new Set(['EPERM', 'EBUSY', 'EACCES', 'EMFILE', 'ENFILE', 'EAGAIN']);
+const RETRIES = 8, backoff = (i: number) => 25 * (i + 1);
+function retrySync<T>(f: () => T): T {
+  for (let i = 0; ; i++) { try { return f(); } catch (e: any) { if (i >= RETRIES || !TRANSIENT.has(e?.code)) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, backoff(i)); } }
+}
+async function retry<T>(f: () => Promise<T>): Promise<T> {
+  for (let i = 0; ; i++) { try { return await f(); } catch (e: any) { if (i >= RETRIES || !TRANSIENT.has(e?.code)) throw e; await new Promise(r => setTimeout(r, backoff(i))); } }
+}
+let tmpSeq = 0;
+const tmpName = (file: string) => `${file}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
 function writeAtomic(file: string, data: string | Buffer) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, data); fs.renameSync(tmp, file);
+  const tmp = tmpName(file);
+  try { retrySync(() => fs.writeFileSync(tmp, data)); retrySync(() => fs.renameSync(tmp, file)); }
+  catch (e) { try { fs.unlinkSync(tmp); } catch { /* not there */ } throw e; }
 }
+async function writeAtomicAsync(file: string, data: Buffer) {
+  await fs.promises.mkdir(path.dirname(file), { recursive: true });
+  const tmp = tmpName(file);
+  try { await retry(() => fs.promises.writeFile(tmp, data)); await retry(() => fs.promises.rename(tmp, file)); }
+  catch (e) { try { await fs.promises.unlink(tmp); } catch { /* not there */ } throw e; }
+}
+/** run `fn` over `items` with at most `limit` running at once */
+async function pool<T>(items: T[], limit: number, fn: (x: T) => Promise<void>) {
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => { while (i < items.length) await fn(items[i++]); }));
+}
+const PARALLEL = 16;
+/** progress callback for long operations: `done` of `total` files */
+export type Progress = (done: number, total: number, phase: 'scan' | 'save' | 'restore') => void;
+/** options of the async commit / checkpoint: `failed` collects files that could not be read (left out, not fatal) */
+export interface WriteOptions { progress?: Progress; failed?: { path: string; error: string }[]; }
 
 export class Store {
   readonly root: string; readonly dir: string;
   private opts: Required<StoreOptions>;
   skipped: string[] = [];          // files left out by the size limit in the last scan
+  unreadable: string[] = [];       // paths scanAsync() could not read (locked), folders end with '/': not in the scan, but NOT deleted
   constructor(root: string, opts: StoreOptions = {}) {
     this.root = root; this.dir = path.join(root, DIR);
     this.opts = { maxFileSizeMB: opts.maxFileSizeMB ?? 20, exclude: opts.exclude ?? [] };
@@ -85,12 +114,44 @@ export class Store {
   // ---------- objects ----------
   private objPath(sha: string) { return path.join(this.dir, 'objects', sha.slice(0, 2), sha.slice(2)); }
   hasObject(sha: string) { return fs.existsSync(this.objPath(sha)); }
-  writeObject(buf: Buffer): string { const s = sha1(buf); if (!this.hasObject(s)) writeAtomic(this.objPath(s), zlib.deflateSync(buf)); return s; }
+  writeObject(buf: Buffer): string {
+    const s = sha1(buf); if (this.hasObject(s)) return s;
+    try { writeAtomic(this.objPath(s), zlib.deflateSync(buf)); } catch (e) { if (!this.hasObject(s)) throw e; }   // same content saved meanwhile: fine
+    return s;
+  }
+  private pendingObjects = new Map<string, Promise<void>>();
+  async writeObjectAsync(buf: Buffer): Promise<string> {
+    const s = sha1(buf); if (this.hasObject(s)) return s;
+    let p = this.pendingObjects.get(s);          // two files with the same content: write it once
+    if (!p) {
+      p = (async () => { const z = await new Promise<Buffer>((ok, no) => zlib.deflate(buf, (e, r) => (e ? no(e) : ok(r))));
+        try { await writeAtomicAsync(this.objPath(s), z); } catch (e) { if (!this.hasObject(s)) throw e; } })();
+      this.pendingObjects.set(s, p); p.then(() => this.pendingObjects.delete(s), () => this.pendingObjects.delete(s));
+    }
+    await p; return s;
+  }
   readObject(sha: string): Buffer { return zlib.inflateSync(fs.readFileSync(this.objPath(sha))); }
 
   // ---------- commits ----------
-  commits(): Commit[] { try { return JSON.parse(fs.readFileSync(path.join(this.dir, 'commits.json'), 'utf8')); } catch { return []; } }
-  private saveCommits(list: Commit[]) { writeAtomic(path.join(this.dir, 'commits.json'), JSON.stringify(list, null, 1)); }
+  // commits.json is parsed once and kept while the file is unchanged (it can be many MB with thousands of files per entry)
+  private commitCache?: { mtime: number; size: number; list: Commit[] };
+  commits(): Commit[] {
+    const f = path.join(this.dir, 'commits.json');
+    try {
+      const st = fs.statSync(f), cc = this.commitCache;
+      if (cc && cc.mtime === st.mtimeMs && cc.size === st.size) return cc.list.slice();
+      const list: Commit[] = JSON.parse(fs.readFileSync(f, 'utf8')); this.commitCache = { mtime: st.mtimeMs, size: st.size, list };
+      return list.slice();
+    } catch { return []; }
+  }
+  private saveCommits(list: Commit[]) {
+    const f = path.join(this.dir, 'commits.json'); this.commitCache = undefined;
+    writeAtomic(f, JSON.stringify(list, null, 1));
+    try { const st = fs.statSync(f); this.commitCache = { mtime: st.mtimeMs, size: st.size, list: list.slice() }; } catch { /* re-read next time */ }
+  }
+  // async writes (commit / checkpoint / restore) run one at a time per store
+  private queue: Promise<unknown> = Promise.resolve();
+  private exclusive<T>(f: () => Promise<T>): Promise<T> { const r = this.queue.then(f, f); this.queue = r.catch(() => undefined); return r; }
   /** last confirmed commit (auto checkpoints are not the baseline) */
   head(): Commit | null { const c = this.commits(); for (let i = c.length - 1; i >= 0; i--) if (!c[i].auto) return c[i]; return null; }
   /** newest entry of any kind */
@@ -131,6 +192,62 @@ export class Store {
     if (fs.existsSync(this.dir)) { try { writeAtomic(path.join(this.dir, 'index.json'), JSON.stringify(next)); } catch { /* cache only */ } }
     return out;
   }
+  /** Same result as scan(), without blocking: folders are listed and files hashed in parallel. */
+  async scanAsync(progress?: Progress): Promise<FileMap> {
+    const ig = this.ignore(), index = this.loadIndex(), next: typeof index = {}, out: FileMap = {};
+    const maxBytes = this.opts.maxFileSizeMB * 1024 * 1024, now = Date.now(), skipped: string[] = [], unreadable: string[] = [], files: [string, string][] = [];
+    const walk = async (abs: string): Promise<void> => {
+      let entries: fs.Dirent[];
+      try { entries = await retry(() => fs.promises.readdir(abs, { withFileTypes: true })); }
+      catch (e: any) { if (e?.code !== 'ENOENT') { const r = toPosix(path.relative(this.root, abs)); unreadable.push(r ? r + '/' : ''); } return; }
+      const dirs: string[] = [];
+      for (const e of entries) {
+        const full = path.join(abs, e.name), rel = toPosix(path.relative(this.root, full));
+        if (e.isSymbolicLink()) continue;
+        if (e.isDirectory()) { if (!ig.ignores(rel, true)) dirs.push(full); continue; }
+        if (e.isFile() && !ig.ignores(rel, false)) files.push([full, rel]);
+      }
+      await pool(dirs, PARALLEL, walk);
+    };
+    await walk(this.root);
+    let done = 0;
+    await pool(files, PARALLEL, async ([full, rel]) => {
+      let st: fs.Stats;
+      try { st = await retry(() => fs.promises.stat(full)); }
+      catch (e: any) { if (e?.code !== 'ENOENT') unreadable.push(rel); progress?.(++done, files.length, 'scan'); return; }   // ENOENT = gone
+      try {
+        if (st.size > maxBytes) { skipped.push(rel); return; }
+        const cached = index[rel];
+        const s = cached && cached[0] === st.size && cached[1] === st.mtimeMs ? cached[2] : sha1(await retry(() => fs.promises.readFile(full)));
+        out[rel] = s;
+        if (now - st.mtimeMs > 3000) next[rel] = [st.size, st.mtimeMs, s];
+      } catch { unreadable.push(rel); }
+      finally { progress?.(++done, files.length, 'scan'); }
+    });
+    this.skipped = skipped.sort(); this.unreadable = unreadable.sort();
+    if (fs.existsSync(this.dir)) { try { await writeAtomicAsync(path.join(this.dir, 'index.json'), Buffer.from(JSON.stringify(next))); } catch { /* cache only */ } }
+    return out;
+  }
+  /** a locked file is missing from scanAsync() but still on disk: never record it as deleted */
+  private lockedTest(): (p: string) => boolean {
+    const files = new Set(this.unreadable.filter(u => u !== '' && !u.endsWith('/'))), dirs = this.unreadable.filter(u => u === '' || u.endsWith('/'));
+    return p => files.has(p) || dirs.some(d => p.startsWith(d));
+  }
+  private withoutLocked(changes: Change[], failed?: { path: string; error: string }[]): Change[] {
+    const isLocked = this.lockedTest();
+    return changes.filter(c => { if (c.kind === 'D' && isLocked(c.path)) { failed?.push({ path: c.path, error: 'locked' }); return false; } return true; });
+  }
+  /** Read and store the files of `changes` into `files` (in parallel). A file that can't be read keeps its previous version and goes to `o.failed`. */
+  private async storeChanges(changes: Change[], files: FileMap, o: WriteOptions): Promise<number> {
+    const todo = changes.filter(c => c.kind !== 'D'); let done = 0, stored = 0;
+    for (const c of changes) if (c.kind === 'D') { delete files[c.path]; stored++; }
+    await pool(todo, PARALLEL, async c => {
+      try { files[c.path] = await this.writeObjectAsync(await retry(() => fs.promises.readFile(path.join(this.root, c.path)))); stored++; }   // hashed again from the bytes we store
+      catch (e: any) { o.failed?.push({ path: c.path, error: e?.code ?? String(e?.message ?? e) }); }
+      finally { o.progress?.(++done, todo.length, 'save'); }
+    });
+    return stored;
+  }
 
   // ---------- status / diff ----------
   static compare(base: FileMap, cur: FileMap): Change[] {
@@ -140,6 +257,10 @@ export class Store {
     return ch.sort((a, b) => a.path.localeCompare(b.path));
   }
   status(): Change[] { const h = this.head(); return h ? Store.compare(h.files, this.scan()) : []; }
+  async statusAsync(progress?: Progress): Promise<{ changes: Change[]; files: FileMap }> {
+    const files = await this.scanAsync(progress), h = this.head(), isLocked = this.lockedTest();
+    return { changes: h ? Store.compare(h.files, files).filter(c => !(c.kind === 'D' && isLocked(c.path))) : [], files };
+  }
   /** what a commit changed compared with its parent (the confirmed commit it was based on) */
   commitChanges(id: string): Change[] { const c = this.getCommit(id); if (!c) return []; const p = c.parent ? this.getCommit(c.parent) : undefined; return Store.compare(p ? p.files : {}, c.files); }
   compareCommits(a: string, b: string): Change[] { const A = this.getCommit(a), B = this.getCommit(b); if (!A || !B) throw new Error('Commit not found.'); return Store.compare(A.files, B.files); }
@@ -172,6 +293,32 @@ export class Store {
     list.push(commit); this.saveCommits(list);
     return commit;
   }
+  /** init() for any number of files, without blocking. */
+  async initAsync(message = 'Initial snapshot', o: WriteOptions = {}): Promise<Commit> {
+    if (this.exists()) throw new Error('This folder is already tracked by SnapTrack.');
+    fs.mkdirSync(path.join(this.dir, 'objects'), { recursive: true });
+    writeAtomic(path.join(this.dir, 'README.txt'), 'SnapTrack data (snapshots of this folder). Delete this folder to stop tracking.\n');
+    this.saveCommits([]);
+    return this.commitAsync(message, { ...o, allowEmpty: true });
+  }
+  /** commit() for any number of files: parallel, non-blocking, with progress. Files that can't be read are left out
+   *  (they stay in Changes) and listed in `o.failed` instead of failing the whole commit. */
+  commitAsync(message: string, o: WriteOptions & { paths?: string[]; allowEmpty?: boolean } = {}): Promise<Commit> {
+    return this.exclusive(async () => {
+      const head = this.head(), cur = await this.scanAsync(o.progress), base: FileMap = head ? { ...head.files } : {};
+      const want = o.paths && new Set(o.paths), failed = o.failed ?? [];
+      const changes = this.withoutLocked(Store.compare(base, cur).filter(c => !want || want.has(c.path)), failed);
+      if (!changes.length && !failed.length && !o.allowEmpty) throw new Error('Nothing to commit.');
+      const stored = await this.storeChanges(changes, base, { ...o, failed });
+      if ((changes.length || failed.length) && !stored && !o.allowEmpty) throw new Error(`Could not read any of the ${changes.length} changed file(s) (${failed[0]?.path}: ${failed[0]?.error}). Close programs that lock them and try again.`);
+      if (this.head()?.id !== head?.id) throw new Error('The history changed while committing (another SnapTrack window?). Please commit again.');
+      const time = new Date().toISOString();
+      const id = sha1(Buffer.from(JSON.stringify({ parent: head?.id ?? null, message, time, files: base }))).slice(0, 12);
+      const commit: Commit = { id, parent: head?.id ?? null, message: message.trim() || '(no message)', time, files: base };
+      const list = this.commits(); list.push(commit); this.saveCommits(list);
+      return commit;
+    });
+  }
   /** Automatic safety snapshot of everything on disk. Does NOT change the baseline (your Changes list stays the same).
    *  Returns null when nothing changed since the newest snapshot. */
   checkpoint(message?: string, opts: { named?: boolean } = {}): Commit | null {
@@ -187,6 +334,44 @@ export class Store {
     if (opts.named) { c.named = true; c.pinned = true; }        // named checkpoints are kept by Clean Up
     list.push(c); this.saveCommits(list); return c;
   }
+  /** checkpoint() for any number of files, without blocking. A file that can't be read keeps its previous version. */
+  checkpointAsync(message?: string, opts: { named?: boolean } = {}, o: WriteOptions = {}): Promise<Commit | null> {
+    return this.exclusive(async () => {
+      if (!this.exists()) return null;
+      const latest = this.latest(), cur = await this.scanAsync(o.progress);
+      const diff = this.withoutLocked(Store.compare(latest ? latest.files : {}, cur), o.failed); if (!diff.length && !opts.named) return null;
+      const files: FileMap = { ...(latest ? latest.files : {}) };
+      await this.storeChanges(diff, files, o);
+      const head = this.head(), time = new Date().toISOString();
+      const msg = message || `Auto checkpoint ${new Date().toLocaleString()}`;
+      const id = sha1(Buffer.from(JSON.stringify({ parent: head?.id ?? null, msg, time, files, auto: true }))).slice(0, 12);
+      const c: Commit = { id, parent: head?.id ?? null, message: msg, time, files, auto: true };
+      if (opts.named) { c.named = true; c.pinned = true; }
+      const list = this.commits(); list.push(c); this.saveCommits(list); return c;
+    });
+  }
+  /** Put many files back to how they are in `commitId` (default: last commit), in parallel. Returns files written / deleted. */
+  restoreFilesAsync(rels: string[], commitId?: string, progress?: Progress): Promise<{ written: number; deleted: number }> {
+    return this.exclusive(async () => {
+      const c = commitId ? this.getCommit(commitId) : this.head(); if (!c) throw new Error('No commit to restore from.');
+      let written = 0, deleted = 0, done = 0;
+      await pool(rels, PARALLEL, async rel => {
+        const full = path.join(this.root, rel), s = c.files[rel];
+        try {
+          if (s) { const z = await fs.promises.readFile(this.objPath(s)); const b = await new Promise<Buffer>((ok, no) => zlib.inflate(z, (e, r) => (e ? no(e) : ok(r))));
+            await fs.promises.mkdir(path.dirname(full), { recursive: true }); await retry(() => fs.promises.writeFile(full, b)); written++; }
+          else { try { await retry(() => fs.promises.unlink(full)); deleted++; } catch (e: any) { if (e?.code !== 'ENOENT') throw e; } }
+        } finally { progress?.(++done, rels.length, 'restore'); }
+      });
+      return { written, deleted };
+    });
+  }
+  /** restoreCommit() for any number of files, without blocking. */
+  async restoreCommitAsync(id: string, progress?: Progress): Promise<{ written: number; deleted: number }> {
+    const c = this.getCommit(id); if (!c) throw new Error('Commit not found.');
+    const diff = Store.compare(c.files, await this.scanAsync(progress));
+    return this.restoreFilesAsync(diff.map(x => x.path), c.id, progress);
+  }
   /** Pinned entries are never removed by prune / Clean Up. */
   setPinned(id: string, pinned: boolean): Commit {
     const list = this.commits(), c = list.find(x => x.id === id || x.id.startsWith(id)); if (!c) throw new Error('Commit not found.');
@@ -194,8 +379,8 @@ export class Store {
     this.saveCommits(list); return c;
   }
   /** Files that are in some snapshot but no longer on disk, newest first, with the last saved version of each. */
-  deletedFiles(): { path: string; commit: Commit; sha: string }[] {
-    const cur = this.scan(), ig = this.ignore(), seen = new Set<string>(), out: { path: string; commit: Commit; sha: string }[] = [];
+  deletedFiles(cur: FileMap = this.scan()): { path: string; commit: Commit; sha: string }[] {
+    const ig = this.ignore(), seen = new Set<string>(), out: { path: string; commit: Commit; sha: string }[] = [];
     for (const c of this.log()) for (const [p, s] of Object.entries(c.files)) {
       if (seen.has(p)) continue; seen.add(p);
       if (!(p in cur) && !ig.ignores(p, false) && !fs.existsSync(path.join(this.root, p))) out.push({ path: p, commit: c, sha: s });
@@ -233,6 +418,8 @@ export class Store {
     const removed = list.length - kept.length; this.saveCommits(kept);
     const g = this.gc(); return { commits: removed, objects: g.objects, bytes: g.bytes };
   }
+  /** prune() that waits for running commits / checkpoints, so it never deletes objects they are still writing */
+  pruneAsync(o: Parameters<Store['prune']>[0]): Promise<ReturnType<Store['prune']>> { return this.exclusive(async () => this.prune(o)); }
   /** delete stored file contents that no commit uses any more */
   gc(): { objects: number; bytes: number } {
     const used = new Set<string>(); for (const c of this.commits()) for (const s of Object.values(c.files)) used.add(s);
@@ -241,6 +428,14 @@ export class Store {
       if (f.endsWith('.tmp') || !used.has(d + f)) { const p = path.join(od, d, f); try { bytes += fs.statSync(p).size; fs.unlinkSync(p); objects++; } catch { /* busy */ } }
     }
     return { objects, bytes };
+  }
+  async storageBytesAsync(): Promise<number> {
+    const walk = async (d: string): Promise<number> => {
+      let n = 0, es: fs.Dirent[]; try { es = await fs.promises.readdir(d, { withFileTypes: true }); } catch { return 0; }
+      await pool(es, PARALLEL, async e => { const p = path.join(d, e.name); if (e.isDirectory()) n += await walk(p); else try { n += (await fs.promises.stat(p)).size; } catch { /* */ } });
+      return n;
+    };
+    return walk(this.dir);
   }
   storageBytes(): number { let n = 0; const walk = (d: string) => { for (const e of fs.existsSync(d) ? fs.readdirSync(d, { withFileTypes: true }) : []) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else try { n += fs.statSync(p).size; } catch { /* */ } } }; walk(this.dir); return n; }
   /** content of the "new" side of a change: from the store when saved, else from disk */
@@ -278,11 +473,13 @@ export class Store {
   // ---------- line stats (+added / −deleted), cached in .snaptrack/stats.json ----------
   private statCache?: Record<string, [number, number] | 'b'>; private statTimer?: NodeJS.Timeout;
   private text(sha?: string): string | null { if (!sha) return ''; if (!this.hasObject(sha)) return null; const b = this.readObject(sha); return isBinary(b) ? null : b.toString('utf8'); }
-  lineStats(c: Change): LineStats | undefined {
+  /** `cachedOnly`: return undefined instead of diffing when the numbers aren't cached yet */
+  lineStats(c: Change, cachedOnly = false): LineStats | undefined {
     const key = `${c.oldSha ?? ''}:${c.newSha ?? ''}`;
     if (!this.statCache) { try { this.statCache = JSON.parse(fs.readFileSync(path.join(this.dir, 'stats.json'), 'utf8')); } catch { this.statCache = {}; } }
     let v = this.statCache![key];
     if (v === undefined) {
+      if (cachedOnly) return undefined;
       if ((c.oldSha && !this.hasObject(c.oldSha)) || (c.newSha && !this.hasObject(c.newSha))) return undefined;
       const a = this.text(c.oldSha), b = this.text(c.newSha);
       if (a === null || b === null) v = 'b';
@@ -293,8 +490,28 @@ export class Store {
     return v === 'b' ? { add: 0, del: 0, binary: true } : { add: v[0], del: v[1] };
   }
   /** what an entry changed: a commit vs its parent commit, a checkpoint vs the commit it was based on */
-  entryChanges(c: Commit): Change[] { return c.auto ? this.compareCommits(c.parent ?? c.id, c.id) : this.commitChanges(c.id); }
+  private changeCache = new Map<string, Change[]>();   // entries never change (only their parent can), so this is safe to keep
+  entryChanges(c: Commit): Change[] {
+    const key = `${c.auto ? 'a' : 'c'}:${c.parent}:${c.id}`; let v = this.changeCache.get(key);
+    if (!v) { v = c.auto ? this.compareCommits(c.parent ?? c.id, c.id) : this.commitChanges(c.id); if (this.changeCache.size > 500) this.changeCache.clear(); this.changeCache.set(key, v); }
+    return v;
+  }
   entryStats(c: Commit): LineStats { const t = { add: 0, del: 0 }; for (const x of this.entryChanges(c)) { const s = this.lineStats(x); if (s && !s.binary) { t.add += s.add; t.del += s.del; } } return t; }
+  /** entryStats() if every file's numbers are cached already, else undefined (no diffing) */
+  cachedEntryStats(c: Commit): LineStats | undefined {
+    const t = { add: 0, del: 0 };
+    for (const x of this.entryChanges(c)) { const s = this.lineStats(x, true); if (!s) return undefined; if (!s.binary) { t.add += s.add; t.del += s.del; } }
+    return t;
+  }
+  /** entryStats() for entries with thousands of files: diffs in short slices and yields in between, so the caller stays responsive */
+  async entryStatsAsync(c: Commit, sliceMs = 15): Promise<LineStats> {
+    const t = { add: 0, del: 0 }; let start = Date.now();
+    for (const x of this.entryChanges(c)) {
+      if (Date.now() - start > sliceMs) { await new Promise(r => setImmediate(r)); start = Date.now(); }
+      const s = this.lineStats(x); if (s && !s.binary) { t.add += s.add; t.del += s.del; }
+    }
+    return t;
+  }
 
   /** Turn the commit history (not checkpoints) into a new Git repository in `target` (must be new or empty), on branch "main".
    *  Needs Git installed. This project folder and its .git (if any) are never touched. */

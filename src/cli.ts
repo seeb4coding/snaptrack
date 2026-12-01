@@ -23,21 +23,29 @@ function printDiff(store: Store, c: Change) {
   }
 }
 
+/** files that were locked or removed while saving: left out (they stay as changes), not fatal */
+function warnFailed(failed: { path: string; error: string }[]) {
+  if (!failed.length) return;
+  console.error(paint(C.y, `${failed.length} file(s) could not be read and were left out (they stay as changes):`));
+  for (const f of failed) console.error(`  ${f.path} (${f.error})`);
+}
+
 async function main(argv: string[]) {
   const [cmd, ...rest] = argv;
   const store = new Store(findRoot(process.cwd()));
   const need = () => { if (!store.exists()) { console.error('Not tracked yet. Run: snaptrack init'); process.exit(1); } };
   switch (cmd) {
-    case 'init': { const c = store.init(); console.log(`Tracking ${Object.keys(c.files).length} file(s) in ${store.root}` + (store.skipped.length ? ` (${store.skipped.length} big file(s) skipped)` : '')); break; }
+    case 'init': { const failed: { path: string; error: string }[] = []; const c = await store.initAsync(undefined, { failed }); warnFailed(failed); console.log(`Tracking ${Object.keys(c.files).length} file(s) in ${store.root}` + (store.skipped.length ? ` (${store.skipped.length} big file(s) skipped)` : '')); break; }
     case 'status': case 'st': { need(); const ch = store.status(); if (!ch.length) { console.log('Nothing changed since the last commit.'); break; }
       console.log(`${ch.length} change(s) since "${store.head()!.message}":`); for (const c of ch) console.log('  ' + paint(KCOL[c.kind], `${c.kind}  ${c.path}`)); break; }
     case 'diff': { need(); const ch = store.status().filter(c => !rest.length || rest.some(r => c.path === r.split(path.sep).join('/'))); if (!ch.length) console.log('No changes.'); for (const c of ch) printDiff(store, c); break; }
     case 'commit': case 'ci': { need(); const mi = rest.indexOf('-m'); const msg = mi >= 0 ? rest[mi + 1] : ''; const files = rest.filter((f, i) => i !== mi && i !== mi + 1 && f !== '-y').map(f => f.split(path.sep).join('/'));
       if (!msg) { console.error('Usage: snaptrack commit -m "message" [files...]'); process.exit(1); }
-      const ch = store.status().filter(c => !files.length || files.includes(c.path)); if (!ch.length) { console.log('Nothing to commit.'); break; }
+      const want = new Set(files), ch = (await store.statusAsync()).changes.filter(c => !files.length || want.has(c.path)); if (!ch.length) { console.log('Nothing to commit.'); break; }
       for (const c of ch) console.log('  ' + paint(KCOL[c.kind], `${c.kind}  ${c.path}`));
       if (!rest.includes('-y') && !(await ask(`Commit these ${ch.length} change(s)?`))) { console.log('Cancelled.'); break; }
-      const c = store.commit(msg, files.length ? files : undefined); console.log(`Committed ${c.id.slice(0, 7)} "${c.message}"`); break; }
+      const failed: { path: string; error: string }[] = [];
+      const c = await store.commitAsync(msg, { paths: files.length ? files : undefined, failed }); warnFailed(failed); console.log(`Committed ${c.id.slice(0, 7)} "${c.message}"`); break; }
     case 'log': { need(); const hid = store.head()?.id; for (const c of store.log()) console.log(`${paint(C.y, c.id.slice(0, 7))} ${paint(C.d, new Date(c.time).toLocaleString())}  ${c.auto ? paint(C.d, '[checkpoint] ') : ''}${c.message}${c.id === hid ? paint(C.g, '  (HEAD)') : ''}`); break; }
     case 'show': { need(); const c = store.getCommit(rest[0] || ''); if (!c) { console.error('Commit not found.'); process.exit(1); }
       console.log(paint(C.b, `${c.id.slice(0, 7)} ${c.message}`)); for (const x of store.commitChanges(c.id)) printDiff(store, x); break; }

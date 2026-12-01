@@ -5,7 +5,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
-import { Store, Change, Commit, LineStats, revertAt } from './core';
+import { Store, Change, Commit, LineStats, FileMap, Progress, revertAt } from './core';
 
 const SCHEME = 'snaptrack';
 const EMPTY = 'empty';
@@ -13,13 +13,16 @@ const COLORS: Record<string, string> = { M: 'snaptrack.modifiedForeground', A: '
 const LABEL: Record<string, string> = { M: 'Modified', A: 'Added (new file)', D: 'Deleted' };
 // baseline content: snaptrack:/rel/path?sha  (sha "empty" = empty file). Stored files are named by their hash, so any folder's store can serve them.
 const baseUri = (rel: string, sha?: string) => vscode.Uri.from({ scheme: SCHEME, path: '/' + rel, query: sha || EMPTY });
+// colored M (yellow) / A (green) / D (red) icons for the Source Control Changes list, same colors as the Explorer badges
+const STATUS_ICON: Record<string, string> = { M: 'modified', A: 'added', D: 'deleted' };
+const statusIcon = (kind: string, theme: 'light' | 'dark') => vscode.Uri.file(path.join(__dirname, '..', 'media', 'status', `${STATUS_ICON[kind]}-${theme}.svg`));
 
 interface Tracker {
   folder: vscode.WorkspaceFolder; root: string; name: string; key: string; store: Store;
   scm: vscode.SourceControl; group: vscode.SourceControlResourceGroup;
-  current: Change[]; byPath: Map<string, Change>; size: number; sizeAt: number; lastCleanup: number;
+  current: Change[]; byPath: Map<string, Change>; files: FileMap; size: number; sizeAt: number; lastCleanup: number;
   fileUri(rel: string): vscode.Uri; relOf(uri: vscode.Uri): string; say(m: string): void;
-  refresh(): void; soon(): void; setupAuto(): void; checkpointNow(why: string): Commit | null; savedFile(name: string): void; dispose(): void;
+  refresh(): Promise<void>; soon(): void; setupAuto(): void; checkpointNow(why: string, quiet?: boolean, failedOut?: { path: string; error: string }[]): Promise<Commit | null>; savedFile(name: string): void; dispose(): void;
 }
 type Node = { type: 'folder'; t: Tracker } | { type: 'commit'; t: Tracker; c: Commit } | { type: 'file'; t: Tracker; c: Commit; x: Change }
   | { type: 'version'; t: Tracker; c: Commit; rel: string; sha: string | null } | { type: 'info'; label: string }
@@ -64,6 +67,27 @@ export function activate(ctx: vscode.ExtensionContext) {
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50); ctx.subscriptions.push(status);
   const mb = (n: number) => (n / 1048576).toFixed(1) + ' MB';
   const ago = (t: string) => { const m = Math.floor((Date.now() - Date.parse(t)) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.floor(m / 60)}h ago` : `${Math.floor(m / 1440)}d ago`; };
+  /** run `f` with a progress notification (or a status bar spinner when `quiet`); `f` gets a throttled core Progress callback */
+  const withProgress = <T>(title: string, f: (p: Progress) => Promise<T>, quiet = false): Thenable<T> =>
+    vscode.window.withProgress({ location: quiet ? vscode.ProgressLocation.Window : vscode.ProgressLocation.Notification, title }, async (bar) => {
+      let last = 0; const verb = { scan: 'checking', save: 'saving', restore: 'restoring' };
+      return f((done, total, phase) => { const now = Date.now(); if (done < total && now - last < 150) return; last = now; bar?.report({ message: `${verb[phase]} ${done.toLocaleString()} / ${total.toLocaleString()} files` }); });
+    });
+  /** the checkpoint saved before Discard / Restore: stop (change nothing) if a file about to be overwritten could not be saved in it */
+  const safetyCheckpoint = async (t: Tracker, why: string, paths?: string[]) => {
+    const failed: { path: string; error: string }[] = []; await t.checkpointNow(why, false, failed);
+    const want = paths && new Set(paths), hit = want ? failed.filter(f => want.has(f.path)) : failed;
+    if (hit.length) {
+      t.say(`${why}: stopped, ${hit.length} file(s) could not be saved in the safety checkpoint:\n  ` + hit.map(f => `${f.path} (${f.error})`).join('\n  '));
+      throw new Error(`${hit.length} file(s) are locked and could not be saved in the safety checkpoint (${hit.slice(0, 3).map(f => f.path).join(', ')}${hit.length > 3 ? ', …' : ''}). Nothing was changed. Close the program using them and try again.`);
+    }
+  };
+  /** tell the user about files that were locked / gone and so were left out */
+  const reportFailed = (t: Tracker, what: string, failed: { path: string; error: string }[]) => {
+    if (!failed.length) return;
+    t.say(`${what}: ${failed.length} file(s) could not be read and were left out:\n  ` + failed.map(f => `${f.path} (${f.error})`).join('\n  '));
+    vscode.window.showWarningMessage(`SnapTrack: ${failed.length} file(s) could not be read (locked or removed) and were left out of the ${what}. They stay in Changes.`, 'Show Details').then(a => a && log.show());
+  };
   const focused = () => trackerFor(vscode.window.activeTextEditor?.document.uri) ?? trackers[0];
   function updateStatus() {
     const t = focused(); if (!t) { status.hide(); return; }
@@ -72,7 +96,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       status.text = `$(history) SnapTrack${tag}: Start`; status.tooltip = `SnapTrack is not tracking ${multi() ? `"${t.name}"` : 'this folder'} yet. Click to start.`;
       status.command = multi() ? { command: 'snaptrack.init', title: 'Start Tracking', arguments: [t.key] } : 'snaptrack.init'; status.show(); return;
     }
-    if (Date.now() - t.sizeAt > 300000) { t.size = t.store.storageBytes(); t.sizeAt = Date.now(); }
+    if (Date.now() - t.sizeAt > 300000) { t.sizeAt = Date.now(); t.store.storageBytesAsync().then(n => { t.size = n; }, () => { /* */ }); }
     const cp = t.store.commits().filter(c => c.auto).pop(), n = t.current.length;
     status.text = `$(history) SnapTrack${tag}: ${n}` + (cp ? ` · $(save) ${ago(cp.time)}` : '');
     status.tooltip = `SnapTrack${tag}: ${n} change(s) since the last commit.` + (cp ? `\nLast checkpoint: ${new Date(cp.time).toLocaleString()} (${ago(cp.time)})` : '') + `\nStorage: ${mb(t.size)} in .snaptrack\nClick to open Source Control.`;
@@ -86,7 +110,7 @@ export function activate(ctx: vscode.ExtensionContext) {
   }
   let refreshViews = () => { /* set once the views exist */ };
   const afterRefresh = () => { setContexts(); refreshViews(); };
-  const refreshAll = () => { for (const t of trackers) t.refresh(); if (!trackers.length) afterRefresh(); };
+  const refreshAll = async () => { await Promise.all(trackers.map(t => t.refresh())); if (!trackers.length) afterRefresh(); };
 
   // ----- one tracker per workspace folder -----
   function createTracker(folder: vscode.WorkspaceFolder): Tracker {
@@ -98,35 +122,46 @@ export function activate(ctx: vscode.ExtensionContext) {
     const fileUri = (rel: string) => vscode.Uri.file(path.join(root, rel));
     const relOf = (uri: vscode.Uri) => path.relative(root, uri.fsPath).split(path.sep).join('/');
     let timer: NodeJS.Timeout | undefined, auto: NodeJS.Timeout | undefined, saveTimer: NodeJS.Timeout | undefined;
+    let running: Promise<void> | undefined, queued: Promise<void> | undefined;   // one scan at a time; requests during a scan share one follow-up scan
     const toState = (c: Change): vscode.SourceControlResourceState => ({
       resourceUri: fileUri(c.path),
       command: { command: 'snaptrack.openDiff', title: 'Open Changes', arguments: [c, key] },
       contextValue: c.kind,
-      decorations: { strikeThrough: c.kind === 'D', faded: false, tooltip: `${LABEL[c.kind]}: ${c.path}` },
+      decorations: { strikeThrough: c.kind === 'D', faded: false, tooltip: `${LABEL[c.kind]}: ${c.path}`, light: { iconPath: statusIcon(c.kind, 'light') }, dark: { iconPath: statusIcon(c.kind, 'dark') } },
     });
     const t: Tracker = {
-      folder, root, name, key, store, scm, group, current: [], byPath: new Map(), size: 0, sizeAt: 0, lastCleanup: 0, fileUri, relOf,
+      folder, root, name, key, store, scm, group, current: [], byPath: new Map(), files: {}, size: 0, sizeAt: 0, lastCleanup: 0, fileUri, relOf,
       say: (m) => say(multi() ? `[${name}] ${m}` : m),
       refresh() {
-        const on = store.exists(), old = [...t.byPath.keys()].map(fileUri);
-        t.current = on ? store.status() : [];
+        if (queued) return queued;
+        if (running) { const next = () => { queued = undefined; return t.refresh(); }; return (queued = running.then(next, next)); }
+        return (running = (async () => {
+        const on = store.exists();
+        const r = on ? await store.statusAsync() : { changes: [], files: {} };
+        const old = [...t.byPath.keys()].map(fileUri);
+        t.current = r.changes; t.files = r.files;
         t.byPath.clear(); for (const c of t.current) t.byPath.set(c.path, c);
         group.resourceStates = t.current.map(toState); scm.count = t.current.length;
         decoEmitter.fire([...old, ...t.current.map(c => fileUri(c.path))]);
         group.label = on ? 'Changes' : 'Not tracking yet: click + above (or "SnapTrack: Start" in the status bar)';
         scm.inputBox.placeholder = on ? 'Message (Ctrl+Enter to commit / confirm changes)' : 'Click + (Start Tracking) above to begin';
         afterRefresh();
+        })().finally(() => { running = undefined; }));
       },
-      soon() { if (timer) clearTimeout(timer); timer = setTimeout(() => { try { t.refresh(); } catch (e: any) { t.say('Refresh failed: ' + (e?.stack ?? e)); } }, 400); },
+      soon() { if (timer) clearTimeout(timer); timer = setTimeout(() => { t.refresh().catch((e: any) => t.say('Refresh failed: ' + (e?.stack ?? e))); }, 400); },
       setupAuto() {
         if (auto) clearInterval(auto); auto = undefined; const m = cfg().get<number>('autoCheckpointMinutes', 10);
-        if (m > 0) auto = setInterval(() => { try { if (store.exists() && t.checkpointNow('Auto checkpoint')) refreshViews(); } catch (e: any) { t.say('Auto checkpoint failed: ' + (e?.message ?? e)); } }, Math.max(1, m) * 60000);
+        if (m > 0) auto = setInterval(() => { if (store.exists()) t.checkpointNow('Auto checkpoint', true).then(c => { if (c) refreshViews(); }, (e: any) => t.say('Auto checkpoint failed: ' + (e?.message ?? e))); }, Math.max(1, m) * 60000);
         (auto as any)?.unref?.();
       },
-      checkpointNow(why) { const c = store.checkpoint(why); if (c) t.say(`Checkpoint ${c.id} "${c.message}"`); return c; },
+      async checkpointNow(why, quiet = false, failedOut) {
+        const failed = failedOut ?? [];
+        const c = await withProgress(`SnapTrack: saving checkpoint "${why}"…`, progress => store.checkpointAsync(why, {}, { progress, failed }), quiet);
+        if (c) t.say(`Checkpoint ${c.id} "${c.message}"`); if (!failedOut) reportFailed(t, 'checkpoint', failed); return c;
+      },
       savedFile(fname) {
         t.soon(); if (!cfg().get('checkpointOnSave', false) || !store.exists()) return;
-        if (saveTimer) clearTimeout(saveTimer); saveTimer = setTimeout(() => { try { if (t.checkpointNow(`Saved ${fname}`)) refreshViews(); } catch { /* */ } }, 1500);
+        if (saveTimer) clearTimeout(saveTimer); saveTimer = setTimeout(() => { t.checkpointNow(`Saved ${fname}`, true).then(c => { if (c) refreshViews(); }, () => { /* */ }); }, 1500);
       },
       dispose() { for (const x of [timer, saveTimer]) if (x) clearTimeout(x); if (auto) clearInterval(auto); watcher.dispose(); group.dispose(); scm.dispose(); },
     };
@@ -146,7 +181,7 @@ export function activate(ctx: vscode.ExtensionContext) {
   function addFolder(folder: vscode.WorkspaceFolder) {
     if (folder.uri.scheme !== 'file' || trackers.some(t => t.key === folder.uri.toString())) return;
     const t = createTracker(folder); trackers.push(t); t.say(`Activated for ${t.root}`);
-    try { t.refresh(); } catch (e: any) { t.say('Initial refresh failed: ' + (e?.stack ?? e)); }
+    t.refresh().catch((e: any) => t.say('Initial refresh failed: ' + (e?.stack ?? e)));
     try { autoCleanup(t); } catch (e: any) { t.say('Auto cleanup failed: ' + (e?.message ?? e)); }
     // first time in this folder: offer to start tracking (the 1.2 single-folder answer counts for the first folder)
     const askKey = 'snaptrack.asked:' + t.key, legacy = vscode.workspace.workspaceFolders?.[0]?.uri.toString() === t.key && ctx.workspaceState.get('snaptrack.asked');
@@ -194,8 +229,8 @@ export function activate(ctx: vscode.ExtensionContext) {
     return uri ? t.byPath.get(t.relOf(uri)) : undefined;
   };
   async function doCommit(t: Tracker, paths?: string[]) {
-    t.refresh();
-    const list = paths ? t.current.filter(c => paths.includes(c.path)) : t.current;
+    await t.refresh();
+    const want = paths && new Set(paths), list = want ? t.current.filter(c => want.has(c.path)) : t.current;
     if (!list.length) { vscode.window.showInformationMessage('SnapTrack: nothing to commit.'); return; }
     let msg = t.scm.inputBox.value.trim();
     if (!msg) msg = (await vscode.window.showInputBox({ prompt: `Commit message for ${list.length} change(s)`, placeHolder: 'What did you change?', value: suggestMessage(list) }))?.trim() ?? '';
@@ -205,10 +240,13 @@ export function activate(ctx: vscode.ExtensionContext) {
       const ok = await vscode.window.showInformationMessage(`Commit ${list.length} change(s)${multi() ? ` in "${t.name}"` : ''}?`, { modal: true, detail: `"${msg}"\n\n${sum}` }, 'Commit');
       if (ok !== 'Commit') return;
     }
-    const c = t.store.commit(msg, paths); t.say(`Committed ${c.id} "${c.message}" (${list.length} change(s))`);
-    if (!paths) t.scm.inputBox.value = '';
-    t.refresh();
-    vscode.window.setStatusBarMessage(`$(check) SnapTrack: committed ${list.length} change(s) as ${c.id.slice(0, 7)}`, 4000);
+    const failed: { path: string; error: string }[] = [];
+    const c = await withProgress(`SnapTrack: committing ${list.length.toLocaleString()} change(s)…`, progress => t.store.commitAsync(msg, { paths, progress, failed }));
+    const n = list.length - failed.length; t.say(`Committed ${c.id} "${c.message}" (${n} change(s))`);
+    if (!paths && !failed.length) t.scm.inputBox.value = '';
+    await t.refresh();
+    vscode.window.setStatusBarMessage(`$(check) SnapTrack: committed ${n} change(s) as ${c.id.slice(0, 7)}`, 4000);
+    reportFailed(t, 'commit', failed);
   }
   /** e.g. "Update index.php, style.css (+1 new, 1 deleted)" */
   function suggestMessage(list: Change[]): string {
@@ -237,8 +275,9 @@ export function activate(ctx: vscode.ExtensionContext) {
   }));
   reg('snaptrack.init', async (arg?: any) => {
     const t = await target(arg, 'untracked'); if (!t) return;
-    await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `SnapTrack: saving the first snapshot${multi() ? ` of "${t.name}"` : ''}…` }, async () => { t.store.init(); });
-    t.refresh();
+    const failed: { path: string; error: string }[] = [];
+    await withProgress(`SnapTrack: saving the first snapshot${multi() ? ` of "${t.name}"` : ''}…`, progress => t.store.initAsync(undefined, { progress, failed }));
+    await t.refresh(); reportFailed(t, 'first snapshot', failed);
     const n = Object.keys(t.store.head()!.files).length; t.say(`Started tracking: ${n} files, ${t.store.skipped.length} skipped (too big)`);
     vscode.window.showInformationMessage(`SnapTrack is tracking ${n} file(s)${multi() ? ` in "${t.name}"` : ''}.` + (t.store.skipped.length ? ` ${t.store.skipped.length} big file(s) skipped (limit: snaptrack.maxFileSizeMB).` : '') + ' Changes will appear in Source Control.');
   });
@@ -262,15 +301,17 @@ export function activate(ctx: vscode.ExtensionContext) {
     const what = sel.length === 1 ? `"${sel[0].path}"` : `${sel.length} files`;
     const detail = (sel.some(c => c.kind === 'A') ? 'New files will be deleted.' : 'Your current changes will be removed.') + ' A safety checkpoint is saved first (see SnapTrack History).';
     if ((await vscode.window.showWarningMessage(`Discard changes in ${what}?`, { modal: true, detail }, 'Discard')) !== 'Discard') return;
-    t.checkpointNow(`Before discarding ${sel.length === 1 ? path.basename(sel[0].path) : sel.length + ' files'}`);
-    for (const c of sel) t.store.restoreFile(c.path);
-    t.refresh();
+    await safetyCheckpoint(t, `Before discarding ${sel.length === 1 ? path.basename(sel[0].path) : sel.length + ' files'}`, sel.map(c => c.path));
+    await withProgress(`SnapTrack: discarding ${sel.length.toLocaleString()} file(s)…`, progress => t.store.restoreFilesAsync(sel.map(c => c.path), undefined, progress));
+    await t.refresh();
   });
   reg('snaptrack.discardAll', async (arg?: any) => {
     const t = await target(arg); if (!t) return;
-    t.refresh(); if (!t.current.length) { vscode.window.showInformationMessage('SnapTrack: nothing to discard.'); return; }
+    await t.refresh(); if (!t.current.length) { vscode.window.showInformationMessage('SnapTrack: nothing to discard.'); return; }
     if ((await vscode.window.showWarningMessage(`Discard ALL ${t.current.length} change(s)${multi() ? ` in "${t.name}"` : ''}?`, { modal: true, detail: 'Every file goes back to the last commit. New files are deleted. A safety checkpoint is saved first (see SnapTrack History).' }, 'Discard All')) !== 'Discard All') return;
-    t.checkpointNow('Before Discard All'); t.store.discardAll(); t.refresh();
+    await safetyCheckpoint(t, 'Before Discard All');
+    await withProgress(`SnapTrack: discarding ${t.current.length.toLocaleString()} change(s)…`, async progress => t.store.restoreFilesAsync((await t.store.statusAsync()).changes.map(c => c.path), undefined, progress));
+    await t.refresh();
   });
   reg('snaptrack.history', async (arg?: any) => {
     const t = await target(arg); if (!t) return;
@@ -294,7 +335,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     if (act?.startsWith('Compare')) await vscode.commands.executeCommand('vscode.diff', baseUri(rel, pick.h.sha ?? undefined), uri, `${path.basename(rel)} (${pick.h.commit.id.slice(0, 7)} ↔ now)`);
     else if (act?.startsWith('Restore')) {
       if ((await vscode.window.showWarningMessage(`Restore ${rel} to "${pick.h.commit.message}"?`, { modal: true, detail: 'The current file is saved in an auto checkpoint first. You can still commit or discard it afterwards.' }, 'Restore')) !== 'Restore') return;
-      t.checkpointNow(`Before restoring ${path.basename(rel)}`); t.store.restoreFile(rel, pick.h.commit.id); t.refresh();
+      await safetyCheckpoint(t, `Before restoring ${path.basename(rel)}`, [rel]); t.store.restoreFile(rel, pick.h.commit.id); await t.refresh();
     }
   });
 
@@ -305,18 +346,31 @@ export function activate(ctx: vscode.ExtensionContext) {
     return `${c.id.slice(0, 7)} · ${today ? d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : d.toLocaleDateString([], { day: 'numeric', month: 'short' }) + ' ' + d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`; };
   let compareBase: { t: Tracker; c: Commit } | undefined;
   const showCheckpoints = () => cfg().get('showCheckpoints', true);
+  // Line counts: small entries are counted right away; big ones (thousands of files) in the background, one at a time, then the view updates.
+  const BIG = 300; let statsChain: Promise<void> = Promise.resolve(); const statsQueued = new Set<string>();
+  const isBig = (t: Tracker, c: Commit) => (safe(() => t.store.entryChanges(c).length) ?? 0) > BIG;
+  function entryStats(t: Tracker, c: Commit): LineStats | undefined {
+    if (!isBig(t, c)) return safe(() => t.store.entryStats(c));
+    const s = safe(() => t.store.cachedEntryStats(c)); if (s) return s;
+    const k = t.key + '|' + c.id;
+    if (!statsQueued.has(k)) {
+      statsQueued.add(k);
+      statsChain = statsChain.then(() => t.store.entryStatsAsync(c)).then(() => histEmitter.fire(undefined), (e: any) => t.say(`Line counts for ${c.id} failed: ${e?.message ?? e}`)).finally(() => statsQueued.delete(k));
+    }
+    return undefined;
+  }
   function commitItem(t: Tracker, c: Commit): vscode.TreeItem {
     const head = t.store.head()?.id === c.id;
     const it = new vscode.TreeItem(c.message, vscode.TreeItemCollapsibleState.Collapsed);
-    const st = c.parent ? statText(safe(() => t.store.entryStats(c))) : '';   // skipped for the first snapshot (every file would count as added)
+    const st = c.parent ? statText(entryStats(t, c)) : '';   // skipped for the first snapshot (every file would count as added)
     it.description = (head ? '● current · ' : '') + (c.pinned ? '📌 ' : '') + fmt(c) + (st ? ` · ${st}` : '') + (compareBase?.c.id === c.id && compareBase.t === t ? ' · selected for compare' : '');
-    it.tooltip = `${c.named ? 'Named checkpoint' : c.auto ? 'Auto checkpoint' : 'Commit'} ${c.id}${c.pinned ? ' (pinned: kept by Clean Up)' : ''}\n${new Date(c.time).toLocaleString()}\n${Object.keys(c.files).length} file(s)` + (st ? `\nLines: ${st}` : '');
+    it.tooltip = `${c.named ? 'Named checkpoint' : c.auto ? 'Auto checkpoint' : 'Commit'} ${c.id}${c.pinned ? ' (pinned: kept by Clean Up)' : ''}\n${new Date(c.time).toLocaleString()}\n${Object.keys(c.files).length} file(s)` + (st ? `\nLines: ${st}` : c.parent && statsQueued.has(t.key + '|' + c.id) ? '\nLines: counting…' : '');
     it.iconPath = new vscode.ThemeIcon(c.named ? 'tag' : c.auto ? 'save' : head ? 'git-commit' : 'circle-outline', c.auto && !c.named ? new vscode.ThemeColor('descriptionForeground') : undefined);
     it.contextValue = (c.auto ? 'snaptrackCheckpoint' : 'snaptrackCommit') + (c.pinned ? 'Pinned' : '');
     return it;
   }
   function fileItem(n: { t: Tracker; c: Commit; x: Change }): vscode.TreeItem {
-    const it = new vscode.TreeItem(path.basename(n.x.path)); const st = statText(safe(() => n.t.store.lineStats(n.x)));
+    const it = new vscode.TreeItem(path.basename(n.x.path)); const st = statText(safe(() => n.t.store.lineStats(n.x, isBig(n.t, n.c))));
     it.description = (path.dirname(n.x.path) === '.' ? n.x.kind : `${n.x.kind} · ${path.dirname(n.x.path)}`) + (st ? ` · ${st}` : '');
     it.resourceUri = n.t.fileUri(n.x.path); it.iconPath = new vscode.ThemeIcon(n.x.kind === 'M' ? 'diff-modified' : n.x.kind === 'A' ? 'diff-added' : 'diff-removed', new vscode.ThemeColor(COLORS[n.x.kind]));
     it.command = { command: 'snaptrack.diffEntry', title: 'Open Diff', arguments: [n] }; it.contextValue = 'snaptrackEntry'; return it;
@@ -328,9 +382,16 @@ export function activate(ctx: vscode.ExtensionContext) {
     if (c.message.toLowerCase().includes(q) || c.id.startsWith(q) || d.toLocaleString().toLowerCase().includes(q) || d.toDateString().toLowerCase().includes(q) || c.time.startsWith(q)) return true;
     return (safe(() => t.store.entryChanges(c)) ?? []).some(x => x.path.toLowerCase().includes(q));
   };
+  // deleted files, from the last scan; recomputed only when the scan or the history changes
+  const delCache = new WeakMap<Tracker, { files: object; head: string | undefined; n: number; v: ReturnType<Store['deletedFiles']> }>();
+  const deletedOf = (t: Tracker) => {
+    const head = t.store.latest()?.id, n = t.store.commits().length, d = delCache.get(t);
+    if (d && d.files === t.files && d.head === head && d.n === n) return d.v;
+    const v = t.store.deletedFiles(t.files); delCache.set(t, { files: t.files, head, n, v }); return v;
+  };
   const folderEntries = (t: Tracker): Node[] => {
     const all = t.store.log().filter(c => (showCheckpoints() || !c.auto) && matches(t, c));
-    const del = filter ? [] : t.store.deletedFiles();
+    const del = filter ? [] : deletedOf(t);
     const out: Node[] = del.length ? [{ type: 'deletedRoot', t, n: del.length }] : [];
     out.push(...all.map(c => ({ type: 'commit', t, c } as Node)));
     return out.length ? out : filter ? [{ type: 'info', label: `Nothing matches "${filter}".` }] : [];
@@ -354,7 +415,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     getChildren(n) {
       if (!n) { const on = tracked(); return on.length > 1 ? on.map(t => ({ type: 'folder', t } as Node)) : on.length ? folderEntries(on[0]) : []; }
       if (n.type === 'folder') return folderEntries(n.t);
-      if (n.type === 'deletedRoot') return n.t.store.deletedFiles().map(d => ({ type: 'deleted', t: n.t, rel: d.path, c: d.commit, sha: d.sha } as Node));
+      if (n.type === 'deletedRoot') return deletedOf(n.t).map(d => ({ type: 'deleted', t: n.t, rel: d.path, c: d.commit, sha: d.sha } as Node));
       if (n.type === 'commit') { const ch = n.t.store.entryChanges(n.c);
         return ch.length ? ch.map(x => ({ type: 'file', t: n.t, c: n.c, x } as Node)) : [{ type: 'info', label: n.c.parent ? '(no file changes)' : `First snapshot: ${Object.keys(n.c.files).length} file(s)` }]; }
       return [];
@@ -404,12 +465,12 @@ export function activate(ctx: vscode.ExtensionContext) {
     vscode.commands.executeCommand('vscode.diff', baseUri(n.rel, n.sha ?? undefined), n.t.fileUri(n.rel), `${path.basename(n.rel)} (${n.c.id.slice(0, 7)} ↔ now)`));
   reg('snaptrack.restoreVersion', async (n: { t: Tracker; c: Commit; rel: string }) => {
     if ((await vscode.window.showWarningMessage(`Restore ${n.rel} to "${n.c.message}"?`, { modal: true, detail: 'The current file is saved in an auto checkpoint first, so you can get it back.' }, 'Restore')) !== 'Restore') return;
-    n.t.checkpointNow(`Before restoring ${path.basename(n.rel)}`); n.t.store.restoreFile(n.rel, n.c.id); n.t.refresh();
+    await safetyCheckpoint(n.t, `Before restoring ${path.basename(n.rel)}`, [n.rel]); n.t.store.restoreFile(n.rel, n.c.id); await n.t.refresh();
   });
   reg('snaptrack.refreshHistory', () => refreshAll());
   reg('snaptrack.compareWithCurrent', async (arg?: any) => {
     const r = await commitFrom(arg, 'Compare which commit with the files on disk now?'); if (!r) return;
-    await showChanges(r.t, r.t.store.compareWithWorking(r.c.id), r.c.message, r.c.id.slice(0, 7), 'now', true);
+    await r.t.refresh(); await showChanges(r.t, Store.compare(r.c.files, r.t.files), r.c.message, r.c.id.slice(0, 7), 'now', true);
   });
   reg('snaptrack.selectForCompare', async (arg?: any) => {
     const r = await commitFrom(arg, 'Select a commit to compare'); if (!r) return; compareBase = r; refreshViews();
@@ -429,29 +490,30 @@ export function activate(ctx: vscode.ExtensionContext) {
   });
   reg('snaptrack.restoreProject', async (arg?: any) => {
     const r = await commitFrom(arg, 'Restore the WHOLE project to which commit?'); if (!r) return; const { t, c } = r;
-    const diff = t.store.compareWithWorking(c.id);
+    await t.refresh(); const diff = Store.compare(c.files, t.files);
     if (!diff.length) return vscode.window.showInformationMessage(`SnapTrack: the files already match "${c.message}".`);
     const sum = diff.slice(0, 8).map(x => `${x.kind === 'A' ? 'delete ' : x.kind === 'D' ? 'bring back ' : 'rewrite '} ${x.path}`).join('\n') + (diff.length > 8 ? `\n…and ${diff.length - 8} more` : '');
     if ((await vscode.window.showWarningMessage(`Restore the whole ${multi() ? `"${t.name}" folder` : 'project'} to "${c.message}" (${c.id.slice(0, 7)})?`, { modal: true,
       detail: `${diff.length} file(s) will change:\n${sum}\n\nYour current files are saved in an auto checkpoint first, so this can be undone.` }, 'Restore Project')) !== 'Restore Project') return;
-    t.checkpointNow(`Before restoring project to ${c.id.slice(0, 7)}`);
-    const res = t.store.restoreCommit(c.id); t.say(`Restored project to ${c.id}: ${res.written} written, ${res.deleted} deleted`); t.refresh();
+    await safetyCheckpoint(t, `Before restoring project to ${c.id.slice(0, 7)}`);
+    const res = await withProgress(`SnapTrack: restoring ${diff.length.toLocaleString()} file(s)…`, progress => t.store.restoreCommitAsync(c.id, progress));
+    t.say(`Restored project to ${c.id}: ${res.written} written, ${res.deleted} deleted`); await t.refresh();
     vscode.window.showInformationMessage(`SnapTrack: project restored to "${c.message}" (${res.written} file(s) written, ${res.deleted} removed). Commit to keep it, or restore the checkpoint to go back.`);
   });
   reg('snaptrack.undoLastCommit', async (arg?: any) => {
     const t = await target(arg); if (!t) return; const h = t.store.head(); if (!h) return;
     if (!h.parent) return vscode.window.showInformationMessage("SnapTrack: the first snapshot can't be undone.");
     if ((await vscode.window.showWarningMessage(`Undo the last commit "${h.message}"?`, { modal: true, detail: 'Your files stay exactly as they are. Its changes come back to the Changes list so you can edit and commit again.' }, 'Undo Commit')) !== 'Undo Commit') return;
-    const c = t.store.undoLastCommit(); t.say(`Undid commit ${c.id} "${c.message}"`); t.scm.inputBox.value = c.message; t.refresh();
+    const c = t.store.undoLastCommit(); t.say(`Undid commit ${c.id} "${c.message}"`); t.scm.inputBox.value = c.message; await t.refresh();
   });
   reg('snaptrack.checkpoint', async (arg?: any) => {
-    const t = await target(arg); if (!t) return; const c = t.checkpointNow('Manual checkpoint'); t.refresh();
+    const t = await target(arg); if (!t) return; const c = await t.checkpointNow('Manual checkpoint'); await t.refresh();
     vscode.window.setStatusBarMessage(c ? `$(save) SnapTrack: checkpoint ${c.id.slice(0, 7)} saved` : '$(save) SnapTrack: nothing new to checkpoint', 3000);
   });
   reg('snaptrack.exportPatch', async (arg?: any) => {
     let t: Tracker | undefined, changes: Change[], name: string;
     if (arg?.type === 'commit') { t = arg.t as Tracker; const c: Commit = arg.c; changes = t.store.entryChanges(c); name = `${c.id.slice(0, 7)}-${safeName(c.message)}.patch`; }
-    else { t = await target(arg); if (!t) return; t.refresh(); changes = t.current; name = `snaptrack-changes-${new Date().toISOString().slice(0, 10)}.patch`; }
+    else { t = await target(arg); if (!t) return; await t.refresh(); changes = t.current; name = `snaptrack-changes-${new Date().toISOString().slice(0, 10)}.patch`; }
     if (!changes.length) return vscode.window.showInformationMessage('SnapTrack: nothing to export.');
     await saveFile(t, name, t.store.patch(changes), { Patch: ['patch', 'diff'] });
   });
@@ -462,7 +524,7 @@ export function activate(ctx: vscode.ExtensionContext) {
   });
   reg('snaptrack.cleanup', async (arg?: any) => {
     const t = await target(arg); if (!t) return;
-    const before = t.store.storageBytes(); const all = t.store.commits();
+    const before = await t.store.storageBytesAsync(); const all = t.store.commits();
     const nAuto = all.filter(c => c.auto).length, nCommits = all.length - nAuto;
     const choices = [
       { label: '$(trash) Delete all auto checkpoints', description: `${nAuto} checkpoint(s)`, o: { allCheckpoints: true } },
@@ -472,7 +534,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     ];
     const p = await vscode.window.showQuickPick(choices, { placeHolder: `SnapTrack storage${multi() ? ` for "${t.name}"` : ''}: ${mb(before)} in .snaptrack. How do you want to clean up?` }); if (!p) return;
     if (Object.keys(p.o).length && (await vscode.window.showWarningMessage(`${p.label.replace(/\$\([^)]+\)\s*/, '')}?`, { modal: true, detail: 'Deleted history cannot be brought back. Your current files and the latest commit are never touched.' }, 'Clean Up')) !== 'Clean Up') return;
-    const r = t.store.prune(p.o); const after = t.store.storageBytes(); t.sizeAt = 0; t.say(`Cleanup: ${r.commits} entries, ${r.objects} objects, ${mb(before)} → ${mb(after)}`); t.refresh();
+    const r = await t.store.pruneAsync(p.o); const after = await t.store.storageBytesAsync(); t.sizeAt = 0; t.say(`Cleanup: ${r.commits} entries, ${r.objects} objects, ${mb(before)} → ${mb(after)}`); await t.refresh();
     vscode.window.showInformationMessage(`SnapTrack cleanup: removed ${r.commits} history entr${r.commits === 1 ? 'y' : 'ies'} and ${r.objects} unused file(s). ${mb(before)} → ${mb(after)}.`);
   });
 
@@ -480,7 +542,9 @@ export function activate(ctx: vscode.ExtensionContext) {
   reg('snaptrack.checkpointNamed', async (arg?: any) => {
     const t = await target(arg); if (!t) return;
     const name = (await vscode.window.showInputBox({ prompt: 'Name this checkpoint', placeHolder: 'e.g. before refactor' }))?.trim(); if (!name) return;
-    const c = t.store.checkpoint(name, { named: true })!; t.say(`Named checkpoint ${c.id} "${name}"`); t.refresh();
+    const failed: { path: string; error: string }[] = [];
+    const c = (await withProgress(`SnapTrack: saving checkpoint "${name}"…`, progress => t.store.checkpointAsync(name, { named: true }, { progress, failed })))!;
+    t.say(`Named checkpoint ${c.id} "${name}"`); reportFailed(t, 'checkpoint', failed); await t.refresh();
     vscode.window.setStatusBarMessage(`$(tag) SnapTrack: checkpoint "${name}" saved`, 3000);
   });
   const pin = (on: boolean) => async (arg?: any) => {
@@ -498,12 +562,12 @@ export function activate(ctx: vscode.ExtensionContext) {
   reg('snaptrack.restoreDeleted', async (arg?: any) => {
     let d: { t: Tracker; rel: string; c: Commit } | undefined = arg?.type === 'deleted' ? arg : undefined;
     if (!d) {
-      const t = await target(arg); if (!t) return; const list = t.store.deletedFiles();
+      const t = await target(arg); if (!t) return; await t.refresh(); const list = t.store.deletedFiles(t.files);
       if (!list.length) return vscode.window.showInformationMessage('SnapTrack: no deleted files in your history.');
       const p = await vscode.window.showQuickPick(list.map(x => ({ label: `$(trash) ${x.path}`, description: `last seen ${fmt(x.commit)} · ${x.commit.message}`, x })), { placeHolder: 'Restore which deleted file?', matchOnDescription: true });
       if (!p) return; d = { t, rel: p.x.path, c: p.x.commit };
     }
-    d.t.store.restoreFile(d.rel, d.c.id); d.t.say(`Restored deleted file ${d.rel} from ${d.c.id}`); d.t.refresh();
+    d.t.store.restoreFile(d.rel, d.c.id); d.t.say(`Restored deleted file ${d.rel} from ${d.c.id}`); await d.t.refresh();
     await vscode.window.showTextDocument(d.t.fileUri(d.rel));
   });
   reg('snaptrack.revertChange', async () => {
@@ -545,8 +609,9 @@ export function activate(ctx: vscode.ExtensionContext) {
   function autoCleanup(t: Tracker) {
     const days = cfg().get<number>('autoCleanup.checkpointMaxAgeDays', 0), max = cfg().get<number>('autoCleanup.maxCheckpoints', 0);
     if ((!days && !max) || !t.store.exists() || Date.now() - t.lastCleanup < 3600000) return; t.lastCleanup = Date.now();
-    const r = t.store.prune({ checkpointsOlderThanDays: days || undefined, maxCheckpoints: max || undefined });
-    if (r.commits) { t.say(`Auto cleanup: removed ${r.commits} checkpoint(s), ${r.objects} unused file(s)`); t.sizeAt = 0; refreshViews(); }
+    t.store.pruneAsync({ checkpointsOlderThanDays: days || undefined, maxCheckpoints: max || undefined }).then(r => {
+      if (r.commits) { t.say(`Auto cleanup: removed ${r.commits} checkpoint(s), ${r.objects} unused file(s)`); t.sizeAt = 0; refreshViews(); }
+    }, (e: any) => t.say('Auto cleanup failed: ' + (e?.message ?? e)));
   }
   const tick = setInterval(() => { try { updateStatus(); for (const t of trackers) autoCleanup(t); } catch (e: any) { say('Status/cleanup failed: ' + (e?.message ?? e)); } }, 60000); (tick as any).unref?.();
   ctx.subscriptions.push({ dispose: () => { clearInterval(tick); for (const t of trackers.splice(0)) t.dispose(); } },
